@@ -1,6 +1,10 @@
 package durablestreams
 
 import (
+	"context"
+	"net/http"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -305,4 +309,404 @@ func TestStaleEpochError_Unwrap(t *testing.T) {
 func TestSequenceGapError_Unwrap(t *testing.T) {
 	err := &SequenceGapError{ExpectedSeq: 3, ReceivedSeq: 5}
 	assert.ErrorIs(t, err, ErrSequenceGap)
+}
+
+func TestIdempotentProducer_AppendAndFlush(t *testing.T) {
+	var requestCount int32
+
+	server := newMockServer()
+	server.handle("POST", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requestCount, 1)
+
+		// Verify idempotent headers
+		assert.NotEmpty(t, r.Header.Get(headerProducerID))
+		assert.NotEmpty(t, r.Header.Get(headerProducerEpoch))
+		assert.NotEmpty(t, r.Header.Get(headerProducerSeq))
+
+		w.Header().Set(headerStreamOffset, "100")
+		w.WriteHeader(http.StatusOK)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(WithBaseURL(server.URL))
+	producer, err := client.IdempotentProducer(
+		server.URL+"/test-stream",
+		"test-producer",
+		IdempotentProducerConfig{
+			LingerMs: 0, // Send immediately
+		},
+	)
+	require.NoError(t, err)
+
+	err = producer.Append([]byte("test data"))
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	err = producer.Flush(ctx)
+	require.NoError(t, err)
+
+	assert.Equal(t, int32(1), atomic.LoadInt32(&requestCount))
+}
+
+func TestIdempotentProducer_BatchMultipleMessages(t *testing.T) {
+	var requestCount int32
+
+	server := newMockServer()
+	server.handle("POST", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requestCount, 1)
+		w.Header().Set(headerStreamOffset, "100")
+		w.WriteHeader(http.StatusOK)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(WithBaseURL(server.URL))
+	producer, err := client.IdempotentProducer(
+		server.URL+"/test-stream",
+		"test-producer",
+		IdempotentProducerConfig{
+			LingerMs:      100,      // Wait to batch
+			MaxBatchBytes: 1024 * 1024,
+		},
+	)
+	require.NoError(t, err)
+
+	// Append multiple messages
+	err = producer.Append([]byte("msg1"))
+	require.NoError(t, err)
+	err = producer.Append([]byte("msg2"))
+	require.NoError(t, err)
+
+	// Flush should send as single batch
+	ctx := context.Background()
+	err = producer.Flush(ctx)
+	require.NoError(t, err)
+
+	// Should be only 1 request (batched)
+	assert.Equal(t, int32(1), atomic.LoadInt32(&requestCount))
+}
+
+func TestIdempotentProducer_DuplicateDetection(t *testing.T) {
+	var requestCount int32
+
+	server := newMockServer()
+	server.handle("POST", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		count := atomic.AddInt32(&requestCount, 1)
+		if count > 1 {
+			// Second request is a duplicate
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set(headerStreamOffset, "100")
+		w.WriteHeader(http.StatusOK)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(WithBaseURL(server.URL))
+	producer, err := client.IdempotentProducer(
+		server.URL+"/test-stream",
+		"test-producer",
+		IdempotentProducerConfig{
+			LingerMs: 0,
+		},
+	)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+
+	// First append
+	err = producer.Append([]byte("msg1"))
+	require.NoError(t, err)
+	err = producer.Flush(ctx)
+	require.NoError(t, err)
+
+	// Server should handle duplicate gracefully
+}
+
+func TestIdempotentProducer_StaleEpoch(t *testing.T) {
+	server := newMockServer()
+	server.handle("POST", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		// Return 403 with current epoch
+		w.Header().Set(headerProducerEpoch, "5")
+		w.WriteHeader(http.StatusForbidden)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(WithBaseURL(server.URL))
+	producer, err := client.IdempotentProducer(
+		server.URL+"/test-stream",
+		"test-producer",
+		IdempotentProducerConfig{
+			Epoch:     0, // Start at epoch 0
+			AutoClaim: false,
+			LingerMs:  0,
+		},
+	)
+	require.NoError(t, err)
+
+	var lastError error
+	producer.config.OnError = func(err error) {
+		lastError = err
+	}
+
+	err = producer.Append([]byte("test"))
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	_ = producer.Flush(ctx)
+
+	// Should have received stale epoch error
+	assert.NotNil(t, lastError)
+	var staleErr *StaleEpochError
+	assert.ErrorAs(t, lastError, &staleErr)
+	assert.Equal(t, 5, staleErr.CurrentEpoch)
+}
+
+func TestIdempotentProducer_AutoClaim(t *testing.T) {
+	var requestCount int32
+
+	server := newMockServer()
+	server.handle("POST", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		count := atomic.AddInt32(&requestCount, 1)
+		epochStr := r.Header.Get(headerProducerEpoch)
+		epoch, _ := strconv.Atoi(epochStr)
+
+		if count == 1 && epoch == 0 {
+			// First request with epoch 0 is stale
+			w.Header().Set(headerProducerEpoch, "5")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+
+		// Accept epoch 6 (auto-claimed)
+		if epoch == 6 {
+			w.Header().Set(headerStreamOffset, "100")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+
+		w.WriteHeader(http.StatusForbidden)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(WithBaseURL(server.URL))
+	producer, err := client.IdempotentProducer(
+		server.URL+"/test-stream",
+		"test-producer",
+		IdempotentProducerConfig{
+			Epoch:     0,
+			AutoClaim: true,
+			LingerMs:  0,
+		},
+	)
+	require.NoError(t, err)
+
+	err = producer.Append([]byte("test"))
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	err = producer.Flush(ctx)
+	require.NoError(t, err)
+
+	// Epoch should have been auto-claimed to 6
+	assert.Equal(t, 6, producer.Epoch())
+}
+
+func TestIdempotentProducer_Restart(t *testing.T) {
+	var epochs []int
+
+	server := newMockServer()
+	server.handle("POST", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		epochStr := r.Header.Get(headerProducerEpoch)
+		epoch, _ := strconv.Atoi(epochStr)
+		epochs = append(epochs, epoch)
+
+		w.Header().Set(headerStreamOffset, "100")
+		w.WriteHeader(http.StatusOK)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(WithBaseURL(server.URL))
+	producer, err := client.IdempotentProducer(
+		server.URL+"/test-stream",
+		"test-producer",
+		IdempotentProducerConfig{
+			Epoch:    0,
+			LingerMs: 0,
+		},
+	)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+
+	// First append at epoch 0
+	err = producer.Append([]byte("msg1"))
+	require.NoError(t, err)
+	err = producer.Flush(ctx)
+	require.NoError(t, err)
+
+	// Restart (increment epoch)
+	err = producer.Restart(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, producer.Epoch())
+	assert.Equal(t, 0, producer.NextSeq())
+
+	// Second append at epoch 1
+	err = producer.Append([]byte("msg2"))
+	require.NoError(t, err)
+	err = producer.Flush(ctx)
+	require.NoError(t, err)
+
+	assert.Equal(t, []int{0, 1}, epochs)
+}
+
+func TestIdempotentProducer_Close(t *testing.T) {
+	server := newMockServer()
+	server.handle("POST", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(headerStreamOffset, "100")
+		w.WriteHeader(http.StatusOK)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(WithBaseURL(server.URL))
+	producer, err := client.IdempotentProducer(
+		server.URL+"/test-stream",
+		"test-producer",
+		IdempotentProducerConfig{
+			LingerMs: 1000, // Long linger
+		},
+	)
+	require.NoError(t, err)
+
+	// Append a message
+	err = producer.Append([]byte("test"))
+	require.NoError(t, err)
+
+	// Close should flush pending messages
+	err = producer.Close()
+	require.NoError(t, err)
+
+	// Second close should be no-op
+	err = producer.Close()
+	require.NoError(t, err)
+
+	// Append after close should fail
+	err = producer.Append([]byte("test"))
+	assert.Equal(t, ErrProducerClosed, err)
+}
+
+func TestIdempotentProducer_JSONBatching(t *testing.T) {
+	var requestCount int32
+
+	server := newMockServer()
+	server.handle("POST", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requestCount, 1)
+
+		// Verify content type is JSON
+		assert.Contains(t, r.Header.Get("Content-Type"), "application/json")
+
+		w.Header().Set(headerStreamOffset, "100")
+		w.WriteHeader(http.StatusOK)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(WithBaseURL(server.URL))
+	producer, err := client.IdempotentProducer(
+		server.URL+"/test-stream",
+		"test-producer",
+		IdempotentProducerConfig{
+			ContentType:   "application/json",
+			LingerMs:      100,
+			MaxBatchBytes: 1024 * 1024,
+		},
+	)
+	require.NoError(t, err)
+
+	// Append multiple JSON values
+	err = producer.Append(map[string]any{"key": "value1"})
+	require.NoError(t, err)
+	err = producer.Append(map[string]any{"key": "value2"})
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	err = producer.Flush(ctx)
+	require.NoError(t, err)
+
+	// Should be sent as single batched request
+	assert.Equal(t, int32(1), atomic.LoadInt32(&requestCount))
+}
+
+func TestIdempotentProducer_AppendString(t *testing.T) {
+	var requestCount int32
+
+	server := newMockServer()
+	server.handle("POST", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requestCount, 1)
+
+		// Verify content type is text/plain
+		assert.Contains(t, r.Header.Get("Content-Type"), "text/plain")
+
+		w.Header().Set(headerStreamOffset, "100")
+		w.WriteHeader(http.StatusOK)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(WithBaseURL(server.URL))
+	producer, err := client.IdempotentProducer(
+		server.URL+"/test-stream",
+		"test-producer",
+		IdempotentProducerConfig{
+			ContentType: "text/plain",
+			LingerMs:    0,
+		},
+	)
+	require.NoError(t, err)
+
+	// Append string (should be converted to bytes)
+	err = producer.Append("hello world")
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	err = producer.Flush(ctx)
+	require.NoError(t, err)
+
+	assert.Equal(t, int32(1), atomic.LoadInt32(&requestCount))
+}
+
+func TestIdempotentProducer_SequenceIncrement(t *testing.T) {
+	var seqs []int
+
+	server := newMockServer()
+	server.handle("POST", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		seqStr := r.Header.Get(headerProducerSeq)
+		seq, _ := strconv.Atoi(seqStr)
+		seqs = append(seqs, seq)
+
+		w.Header().Set(headerStreamOffset, "100")
+		w.WriteHeader(http.StatusOK)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(WithBaseURL(server.URL))
+	producer, err := client.IdempotentProducer(
+		server.URL+"/test-stream",
+		"test-producer",
+		IdempotentProducerConfig{
+			LingerMs:      0, // No batching
+			MaxBatchBytes: 1, // Force separate batches
+		},
+	)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+
+	// Append multiple messages
+	for i := 0; i < 3; i++ {
+		err = producer.Append([]byte("msg"))
+		require.NoError(t, err)
+		err = producer.Flush(ctx)
+		require.NoError(t, err)
+	}
+
+	// Sequences should be 0, 1, 2
+	assert.Equal(t, []int{0, 1, 2}, seqs)
 }

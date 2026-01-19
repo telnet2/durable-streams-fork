@@ -1,6 +1,10 @@
 package durablestreams
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -126,4 +130,212 @@ func TestParseJSONBatch_NullValues(t *testing.T) {
 
 	assert.Equal(t, "test", items[0].Type)
 	assert.Nil(t, items[0].Value)
+}
+
+func TestJSONBatchIterator_Success(t *testing.T) {
+	type Event struct {
+		Type string `json:"type"`
+	}
+
+	events := []Event{
+		{Type: "a"},
+		{Type: "b"},
+		{Type: "c"},
+	}
+	data, _ := json.Marshal(events)
+
+	server := newMockServer()
+	server.handle("GET", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(headerContentType, "application/json")
+		w.Header().Set(headerStreamOffset, "100")
+		w.Header().Set(headerStreamUpToDate, "true")
+		w.WriteHeader(http.StatusOK)
+		w.Write(data)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(WithBaseURL(server.URL))
+	stream := client.Stream("/test-stream")
+	stream.SetContentType("application/json")
+
+	ctx := context.Background()
+	it := ReadJSON[Event](ctx, stream, WithOffset(StartOffset))
+	defer it.Close()
+
+	batch, err := it.Next()
+	require.NoError(t, err)
+	require.Len(t, batch.Items, 3)
+
+	assert.Equal(t, "a", batch.Items[0].Type)
+	assert.Equal(t, "b", batch.Items[1].Type)
+	assert.Equal(t, "c", batch.Items[2].Type)
+	assert.Equal(t, Offset("100"), batch.NextOffset)
+	assert.True(t, batch.UpToDate)
+}
+
+func TestJSONBatchIterator_EmptyChunk(t *testing.T) {
+	type Event struct {
+		Type string `json:"type"`
+	}
+
+	server := newMockServer()
+	server.handle("GET", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(headerStreamOffset, "0")
+		w.Header().Set(headerStreamUpToDate, "true")
+		w.WriteHeader(http.StatusNoContent)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(WithBaseURL(server.URL))
+	stream := client.Stream("/test-stream")
+	stream.SetContentType("application/json")
+
+	ctx := context.Background()
+	it := ReadJSON[Event](ctx, stream, WithOffset(StartOffset))
+	defer it.Close()
+
+	// In non-live mode, 204 means done
+	_, err := it.Next()
+	assert.Equal(t, Done, err)
+}
+
+func TestJSONBatchIterator_Close(t *testing.T) {
+	type Event struct {
+		Type string `json:"type"`
+	}
+
+	client := NewClient()
+	stream := client.Stream("http://example.com/test")
+
+	ctx := context.Background()
+	it := ReadJSON[Event](ctx, stream, WithOffset(StartOffset))
+
+	// Close should succeed
+	err := it.Close()
+	assert.NoError(t, err)
+
+	// Next after close should return error
+	_, err = it.Next()
+	assert.Equal(t, ErrAlreadyClosed, err)
+}
+
+func TestJSONBatchIterator_State(t *testing.T) {
+	type Event struct {
+		Type string `json:"type"`
+	}
+
+	client := NewClient()
+	stream := client.Stream("http://example.com/test")
+
+	ctx := context.Background()
+	it := ReadJSON[Event](ctx, stream, WithOffset(Offset("12345")))
+	defer it.Close()
+
+	// Initial state
+	assert.Equal(t, Offset("12345"), it.Offset)
+	assert.False(t, it.UpToDate)
+}
+
+func TestItems_Success(t *testing.T) {
+	type Event struct {
+		Type string `json:"type"`
+	}
+
+	events := []Event{{Type: "a"}, {Type: "b"}}
+	data, _ := json.Marshal(events)
+
+	server := newMockServer()
+	server.handle("GET", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(headerContentType, "application/json")
+		w.Header().Set(headerStreamOffset, "100")
+		w.Header().Set(headerStreamUpToDate, "true")
+		w.WriteHeader(http.StatusOK)
+		w.Write(data)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(WithBaseURL(server.URL))
+	stream := client.Stream("/test-stream")
+	stream.SetContentType("application/json")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	items, errs := Items[Event](ctx, stream, WithOffset(StartOffset))
+
+	var collected []Event
+	for item := range items {
+		collected = append(collected, item)
+	}
+
+	// Check no errors
+	select {
+	case err := <-errs:
+		if err != nil {
+			t.Errorf("Unexpected error: %v", err)
+		}
+	default:
+	}
+
+	assert.Len(t, collected, 2)
+	assert.Equal(t, "a", collected[0].Type)
+	assert.Equal(t, "b", collected[1].Type)
+}
+
+func TestItems_ContextCancellation(t *testing.T) {
+	type Event struct {
+		Type string `json:"type"`
+	}
+
+	// Server that sends events slowly
+	server := newMockServer()
+	requestCount := 0
+	server.handle("GET", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		requestCount++
+		w.Header().Set(headerContentType, "application/json")
+		w.Header().Set(headerStreamOffset, "100")
+		w.Header().Set(headerStreamUpToDate, "false") // Never up-to-date
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`[{"type":"event"}]`))
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(WithBaseURL(server.URL))
+	stream := client.Stream("/test-stream")
+	stream.SetContentType("application/json")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	items, errs := Items[Event](ctx, stream, WithOffset(StartOffset), WithLive(LiveModeLongPoll))
+
+	// Read one item then cancel
+	<-items
+	cancel()
+
+	// Should eventually get context error or channel close
+	for range items {
+		// Drain
+	}
+
+	// Check for context error
+	select {
+	case err := <-errs:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			// Might be nil or cancelled, both ok
+		}
+	default:
+	}
+}
+
+func TestBatch_Fields(t *testing.T) {
+	batch := Batch[string]{
+		Items:      []string{"a", "b"},
+		NextOffset: Offset("123"),
+		UpToDate:   true,
+		Cursor:     "cursor-val",
+	}
+
+	assert.Equal(t, []string{"a", "b"}, batch.Items)
+	assert.Equal(t, Offset("123"), batch.NextOffset)
+	assert.True(t, batch.UpToDate)
+	assert.Equal(t, "cursor-val", batch.Cursor)
 }

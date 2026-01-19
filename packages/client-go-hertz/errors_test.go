@@ -114,3 +114,59 @@ func TestSentinelErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestNewStreamError(t *testing.T) {
+	err := newStreamError("append", "http://example.com/stream", 500, ErrBadRequest)
+
+	var streamErr *StreamError
+	assert.True(t, errors.As(err, &streamErr))
+	assert.Equal(t, "append", streamErr.Op)
+	assert.Equal(t, "http://example.com/stream", streamErr.URL)
+	assert.Equal(t, 500, streamErr.StatusCode)
+	assert.Equal(t, ErrBadRequest, streamErr.Err)
+}
+
+func TestErrorFromStatus_UnknownCode(t *testing.T) {
+	// Unknown status codes should return a generic error
+	err := errorFromStatus(418) // I'm a teapot
+	assert.NotNil(t, err)
+	assert.Contains(t, err.Error(), "418")
+}
+
+func TestStreamError_ErrorMessage(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      *StreamError
+		contains []string
+	}{
+		{
+			name: "with all fields",
+			err: &StreamError{
+				Op:         "read",
+				URL:        "http://example.com/stream",
+				StatusCode: 404,
+				Err:        ErrStreamNotFound,
+			},
+			contains: []string{"read", "http://example.com/stream", "404", "stream not found"},
+		},
+		{
+			name: "without status code",
+			err: &StreamError{
+				Op:         "create",
+				URL:        "http://example.com/stream",
+				StatusCode: 0,
+				Err:        errors.New("network error"),
+			},
+			contains: []string{"create", "http://example.com/stream", "network error"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			errMsg := tt.err.Error()
+			for _, substr := range tt.contains {
+				assert.Contains(t, errMsg, substr)
+			}
+		})
+	}
+}

@@ -2,10 +2,13 @@ package durablestreams
 
 import (
 	"context"
+	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestIsRetryableStatus(t *testing.T) {
@@ -126,4 +129,166 @@ func TestSleepWithContext(t *testing.T) {
 		assert.Equal(t, context.DeadlineExceeded, err)
 		assert.True(t, elapsed < 100*time.Millisecond) // Should exit quickly
 	})
+}
+
+func TestClient_RetryOnServerError(t *testing.T) {
+	var requestCount int32
+
+	server := newMockServer()
+	server.handle("POST", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		count := atomic.AddInt32(&requestCount, 1)
+		if count < 3 {
+			// First two requests fail with 503
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		// Third request succeeds
+		w.Header().Set(headerStreamOffset, "100")
+		w.WriteHeader(http.StatusOK)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(
+		WithBaseURL(server.URL),
+		WithRetryPolicy(RetryPolicy{
+			MaxRetries:   5,
+			InitialDelay: 1 * time.Millisecond,
+			MaxDelay:     10 * time.Millisecond,
+			Multiplier:   2.0,
+		}),
+	)
+	stream := client.Stream("/test-stream")
+
+	ctx := context.Background()
+	result, err := stream.Append(ctx, []byte("test"))
+
+	require.NoError(t, err)
+	assert.NotEmpty(t, result.NextOffset)
+	assert.Equal(t, int32(3), atomic.LoadInt32(&requestCount))
+}
+
+func TestClient_RetryOn429(t *testing.T) {
+	var requestCount int32
+
+	server := newMockServer()
+	server.handle("POST", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		count := atomic.AddInt32(&requestCount, 1)
+		if count < 2 {
+			// First request fails with 429
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		// Second request succeeds
+		w.Header().Set(headerStreamOffset, "100")
+		w.WriteHeader(http.StatusOK)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(
+		WithBaseURL(server.URL),
+		WithRetryPolicy(RetryPolicy{
+			MaxRetries:   3,
+			InitialDelay: 1 * time.Millisecond,
+			MaxDelay:     10 * time.Millisecond,
+			Multiplier:   2.0,
+		}),
+	)
+	stream := client.Stream("/test-stream")
+
+	ctx := context.Background()
+	result, err := stream.Append(ctx, []byte("test"))
+
+	require.NoError(t, err)
+	assert.NotEmpty(t, result.NextOffset)
+	assert.Equal(t, int32(2), atomic.LoadInt32(&requestCount))
+}
+
+func TestClient_NoRetryOn4xx(t *testing.T) {
+	var requestCount int32
+
+	server := newMockServer()
+	server.handle("POST", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requestCount, 1)
+		w.WriteHeader(http.StatusNotFound)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(
+		WithBaseURL(server.URL),
+		WithRetryPolicy(RetryPolicy{
+			MaxRetries:   5,
+			InitialDelay: 1 * time.Millisecond,
+			MaxDelay:     10 * time.Millisecond,
+			Multiplier:   2.0,
+		}),
+	)
+	stream := client.Stream("/test-stream")
+
+	ctx := context.Background()
+	_, err := stream.Append(ctx, []byte("test"))
+
+	require.Error(t, err)
+	// Should not retry 404
+	assert.Equal(t, int32(1), atomic.LoadInt32(&requestCount))
+}
+
+func TestClient_MaxRetriesExceeded(t *testing.T) {
+	var requestCount int32
+
+	server := newMockServer()
+	server.handle("POST", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requestCount, 1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(
+		WithBaseURL(server.URL),
+		WithRetryPolicy(RetryPolicy{
+			MaxRetries:   2,
+			InitialDelay: 1 * time.Millisecond,
+			MaxDelay:     10 * time.Millisecond,
+			Multiplier:   2.0,
+		}),
+	)
+	stream := client.Stream("/test-stream")
+
+	ctx := context.Background()
+	_, err := stream.Append(ctx, []byte("test"))
+
+	require.Error(t, err)
+	// 1 initial + 2 retries = 3 total
+	assert.Equal(t, int32(3), atomic.LoadInt32(&requestCount))
+}
+
+func TestClient_RetryWithContextTimeout(t *testing.T) {
+	var requestCount int32
+
+	server := newMockServer()
+	server.handle("POST", "/test-stream", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requestCount, 1)
+		// Slow response to trigger timeout
+		time.Sleep(100 * time.Millisecond)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	t.Cleanup(server.Close)
+
+	client := NewClient(
+		WithBaseURL(server.URL),
+		WithRetryPolicy(RetryPolicy{
+			MaxRetries:   5,
+			InitialDelay: 50 * time.Millisecond,
+			MaxDelay:     100 * time.Millisecond,
+			Multiplier:   2.0,
+		}),
+	)
+	stream := client.Stream("/test-stream")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	_, err := stream.Append(ctx, []byte("test"))
+
+	// Should fail with context error
+	require.Error(t, err)
 }
